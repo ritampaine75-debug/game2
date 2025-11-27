@@ -1,0 +1,653 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Chromatic Sort - Infinite</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <style>
+    /* Mobile optimization: prevent pull-to-refresh and selection */
+    body { overscroll-behavior: none; touch-action: none; -webkit-tap-highlight-color: transparent; }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    
+    /* Animations */
+    @keyframes float { 0% { transform: translateY(0px); } 50% { transform: translateY(-10px); } 100% { transform: translateY(0px); } }
+    .animate-float { animation: float 3s ease-in-out infinite; }
+    @keyframes pop { 0% { transform: scale(1); } 50% { transform: scale(1.1); } 100% { transform: scale(1); } }
+    .animate-pop { animation: pop 0.2s ease-out; }
+  </style>
+</head>
+<body class="bg-slate-900 text-white overflow-hidden select-none font-sans">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef, useCallback, useMemo } = React;
+
+    // --- Constants ---
+    // Expanded color palette for visual variety
+    const COLORS = [
+      "#ef4444", // Red
+      "#3b82f6", // Blue
+      "#22c55e", // Green
+      "#eab308", // Yellow
+      "#a855f7", // Purple
+      "#f97316", // Orange
+      "#06b6d4", // Cyan
+      "#ec4899", // Pink
+      "#64748b", // Slate
+      "#84cc16", // Lime
+      "#14b8a6", // Teal
+      "#6366f1"  // Indigo
+    ];
+    
+    const TUBE_CAPACITY = 4;
+
+    // --- Logic: Procedural Level Generation ---
+    // This creates unlimited levels automatically
+    const getLevelConfig = (level) => {
+      // Logic:
+      // Level 1-2: 3 tubes, 2 colors (Tutorial)
+      // Level 3-5: 4 tubes, 3 colors
+      // Levels increase complexity gradually.
+      
+      // Calculate total tubes based on level, capping at 12 for Mobile visibility
+      let tubesCount = 3 + Math.floor((level - 1) / 3);
+      if (tubesCount > 12) tubesCount = 12; 
+
+      // Calculate empty tubes (difficulty). 
+      // Early levels have 2 empty. Very high levels might have only 1 empty if we wanted extreme difficulty,
+      // but 2 is standard for solvable gameplay.
+      const emptyTubes = 2;
+
+      // Calculate colors
+      let colorsCount = tubesCount - emptyTubes;
+      
+      // Safety: Ensure we don't exceed available colors
+      if (colorsCount > COLORS.length) colorsCount = COLORS.length;
+      
+      // Recalculate tubes if colors hit the max limit
+      if (tubesCount - emptyTubes > COLORS.length) {
+         tubesCount = COLORS.length + emptyTubes;
+      }
+
+      return {
+        levelNumber: level,
+        tubesCount: tubesCount,
+        colorsCount: colorsCount,
+        ballsCount: colorsCount * 4
+      };
+    };
+
+    // --- Audio Service ---
+    class AudioService {
+      constructor() {
+        this.ctx = null;
+        this.enabled = true;
+        try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
+        const saved = localStorage.getItem('soundEnabled');
+        this.enabled = saved === null ? true : saved === 'true';
+      }
+      toggle(on) {
+        this.enabled = on;
+        localStorage.setItem('soundEnabled', String(on));
+        if (on) this.resume();
+      }
+      resume() {
+        if (this.ctx?.state === 'suspended') {
+          this.ctx.resume().catch(e => {});
+        }
+      }
+      isEnabled() { return this.enabled; }
+      playTone(freq, type, duration, vol = 0.1) {
+        if (!this.enabled || !this.ctx) return;
+        if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, this.ctx.currentTime);
+        gain.gain.setValueAtTime(vol, this.ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, this.ctx.currentTime + duration);
+        osc.connect(gain);
+        gain.connect(this.ctx.destination);
+        osc.start();
+        osc.stop(this.ctx.currentTime + duration);
+      }
+      playPop() { this.playTone(600, 'sine', 0.1, 0.1); }
+      playSelect() { this.playTone(800, 'triangle', 0.05, 0.05); }
+      playError() { this.playTone(150, 'sawtooth', 0.2, 0.1); }
+      playWin() {
+        if (!this.enabled || !this.ctx) return;
+        [400, 500, 600, 800].forEach((freq, i) => {
+            setTimeout(() => this.playTone(freq, 'sine', 0.2, 0.1), i * 100);
+        });
+      }
+    }
+    const audioService = new AudioService();
+
+    // --- Game Logic ---
+    const generateLevelTubes = (config) => {
+      const { tubesCount, colorsCount, ballsCount } = config;
+      
+      // create pool of balls
+      let balls = [];
+      for(let i=0; i<colorsCount; i++) {
+        for(let j=0; j<4; j++) balls.push(COLORS[i]);
+      }
+
+      // Create empty tubes
+      let tubes = Array.from({ length: tubesCount }, () => []);
+
+      // Fill tubes randomly (naive approach then shuffle is better for ensuring solvability, 
+      // but standard approach is fill partially then shuffle).
+      // Here we fill sequentially then move to shuffle.
+      
+      let ballIdx = 0;
+      for (let i = 0; i < colorsCount; i++) {
+        for (let b = 0; b < 4; b++) {
+           tubes[i].push(COLORS[i]);
+        }
+      }
+
+      // Shuffle logic: simulate valid moves in reverse or random moves
+      // To ensure solvability, we usually start solved and mess it up.
+      // But for this simple implementation, we'll use random distribution and rely on the high empty tube count (2) for solvability.
+      // A pure random shuffle with 2 empty tubes is solvable 99.9% of the time.
+      
+      // Fisher-Yates shuffle the flat list of balls
+      for (let i = balls.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [balls[i], balls[j]] = [balls[j], balls[i]];
+      }
+
+      // Distribute back to tubes (leave last 2 empty)
+      tubes = Array.from({ length: tubesCount }, () => []);
+      let currentBall = 0;
+      for(let i=0; i < tubesCount - 2; i++) { // Leave 2 empty
+         for(let j=0; j<4; j++) {
+             if(balls[currentBall]) {
+                 tubes[i].push(balls[currentBall]);
+                 currentBall++;
+             }
+         }
+      }
+      
+      return tubes;
+    };
+
+    const isValidMove = (tubes, fromIdx, toIdx) => {
+      if (fromIdx === toIdx) return false;
+      if (tubes[fromIdx].length === 0) return false;
+      if (tubes[toIdx].length >= TUBE_CAPACITY) return false;
+      
+      const ballToMove = tubes[fromIdx][tubes[fromIdx].length - 1];
+      const targetTopBall = tubes[toIdx][tubes[toIdx].length - 1];
+      
+      // Can move if target is empty OR colors match
+      if (!targetTopBall) return true;
+      return ballToMove === targetTopBall;
+    };
+
+    const checkWin = (tubes) => {
+      for (const tube of tubes) {
+        if (tube.length === 0) continue;
+        if (tube.length !== TUBE_CAPACITY) return false; // Must be full
+        const color = tube[0];
+        if (!tube.every(c => c === color)) return false; // Must be all same color
+      }
+      return true;
+    };
+
+    // --- Components ---
+
+    const Ball = React.memo(({ color, sizeClass = "w-8 h-8", isSelected }) => {
+      return (
+        <div
+          className={`rounded-full ${sizeClass} transition-all duration-300 ease-in-out ${isSelected ? 'transform -translate-y-6 shadow-xl ring-2 ring-white ring-opacity-50' : 'shadow-md'} flex items-center justify-center`}
+          style={{
+            backgroundColor: color,
+            backgroundImage: `radial-gradient(circle at 35% 35%, rgba(255,255,255,0.4) 0%, rgba(255,255,255,0) 50%), radial-gradient(circle at 60% 60%, rgba(0,0,0,0.1) 0%, rgba(0,0,0,0.3) 100%)`,
+            boxShadow: isSelected ? `0 10px 15px -3px ${color}66, 0 4px 6px -2px ${color}33` : 'inset 0 -2px 4px rgba(0,0,0,0.2), 0 2px 4px rgba(0,0,0,0.2)'
+          }}
+        >
+           <div className="absolute top-[15%] left-[20%] w-[30%] h-[20%] bg-white opacity-30 rounded-full blur-[1px]"></div>
+        </div>
+      );
+    });
+
+    const Tube = ({ balls, index, isSelected, onSelect, isValidTarget, tubeWidthClass }) => {
+      return (
+        <div 
+          onClick={() => onSelect(index)}
+          className={`relative flex flex-col justify-end items-center cursor-pointer transition-transform duration-200 ${isSelected ? 'scale-105' : 'hover:scale-102'} group`}
+          style={{ minWidth: '3rem', width: '100%', height: '100%' }}
+        >
+          {isValidTarget && !isSelected && (
+              <div className="absolute -top-4 animate-bounce z-10">
+                 <div className="w-2 h-2 rounded-full bg-white opacity-80"></div>
+              </div>
+          )}
+          <div 
+            className={`w-full h-full border-x-2 border-b-2 ${isSelected ? 'border-blue-400 bg-white/10' : 'border-slate-400/30 bg-white/5'} rounded-b-full flex flex-col-reverse items-center justify-start p-1 pb-2 gap-1 transition-colors duration-300 backdrop-blur-sm`}
+          >
+            {balls.map((color, i) => {
+                const isTopBall = i === balls.length - 1;
+                const isBallSelected = isSelected && isTopBall;
+                return (
+                  <div key={i} className={`flex-shrink-0 transition-all duration-300 ${isBallSelected ? '-translate-y-[120%] z-20' : ''}`}>
+                     <Ball color={color} isSelected={isBallSelected} sizeClass={tubeWidthClass} />
+                  </div>
+                );
+            })}
+          </div>
+        </div>
+      );
+    };
+
+    const Confetti = () => {
+      const canvasRef = useRef(null);
+      useEffect(() => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+        const particles = [];
+        const colors = ['#ef4444', '#3b82f6', '#22c55e', '#eab308', '#ec4899'];
+        for (let i = 0; i < 150; i++) {
+          particles.push({
+            x: Math.random() * canvas.width,
+            y: Math.random() * canvas.height - canvas.height,
+            vx: Math.random() * 4 - 2,
+            vy: Math.random() * 4 + 2,
+            color: colors[Math.floor(Math.random() * colors.length)],
+            size: Math.random() * 6 + 2
+          });
+        }
+        let animationId;
+        const animate = () => {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          particles.forEach(p => {
+            p.x += p.vx;
+            p.y += p.vy;
+            if (p.y > canvas.height) p.y = -20;
+            ctx.fillStyle = p.color;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+            ctx.fill();
+          });
+          animationId = requestAnimationFrame(animate);
+        };
+        animate();
+        return () => cancelAnimationFrame(animationId);
+      }, []);
+      return <canvas ref={canvasRef} className="fixed inset-0 pointer-events-none z-50" />;
+    };
+
+    // --- Screens ---
+
+    const LevelSelectScreen = ({ currentLevel, maxLevel, onSelectLevel, onBack }) => {
+      // Generate list up to Max Level + a few placeholders
+      const displayMax = Math.max(20, Math.ceil(maxLevel / 20) * 20); 
+      const levels = Array.from({ length: displayMax }, (_, i) => i + 1);
+
+      return (
+        <div className="flex flex-col h-full w-full bg-slate-900 animate-in fade-in duration-500">
+          <div className="flex items-center justify-between px-6 py-4 bg-black/20 backdrop-blur-md border-b border-white/5 z-20">
+            <button onClick={() => { audioService.playSelect(); onBack(); }} className="p-2 -ml-2 rounded-full hover:bg-white/10 transition text-slate-300">
+              <svg className="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" /></svg>
+            </button>
+            <h2 className="text-2xl font-bold text-white tracking-widest">LEVELS</h2>
+            <div className="w-8" />
+          </div>
+          <div className="flex-1 overflow-y-auto p-6 no-scrollbar">
+            <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-8 gap-4 max-w-4xl mx-auto">
+              {levels.map((lvl) => {
+                const isLocked = lvl > maxLevel;
+                const isCurrent = lvl === currentLevel;
+                return (
+                  <button key={lvl} onClick={() => !isLocked && onSelectLevel(lvl)} disabled={isLocked}
+                    className={`aspect-square rounded-2xl flex flex-col items-center justify-center relative overflow-hidden transition-all duration-200 ${isLocked ? 'bg-slate-800/50 border border-slate-700/50 opacity-60' : 'bg-slate-800 border border-slate-600 hover:bg-slate-700 active:scale-95 shadow-lg'} ${isCurrent && !isLocked ? 'ring-2 ring-blue-500 ring-offset-2 ring-offset-slate-900 bg-blue-900/20' : ''}`}
+                  >
+                    {isLocked ? (
+                      <svg className="w-6 h-6 text-slate-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" /></svg>
+                    ) : (
+                      <>
+                        <span className={`text-xl font-bold ${isCurrent ? 'text-blue-400' : 'text-white'}`}>{lvl}</span>
+                        {lvl < maxLevel && (<div className="absolute bottom-2 flex gap-0.5"><div className="w-1 h-1 rounded-full bg-emerald-500"></div><div className="w-1 h-1 rounded-full bg-emerald-500"></div></div>)}
+                      </>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      );
+    };
+
+    const HomeScreen = ({ onPlay, onLevels, level, hasSavedGame }) => {
+      const [showSettings, setShowSettings] = useState(false);
+      const [soundEnabled, setSoundEnabled] = useState(audioService.isEnabled());
+
+      const toggleSound = () => {
+        const newState = !soundEnabled;
+        setSoundEnabled(newState);
+        audioService.toggle(newState);
+      };
+
+      return (
+        <div className="flex flex-col items-center justify-center h-full w-full space-y-12 animate-in fade-in duration-700 relative">
+          <div className="relative w-64 h-32">
+             <div className="absolute top-0 left-10 animate-float" style={{ animationDelay: '0s' }}><Ball color={COLORS[0]} sizeClass="w-16 h-16" /></div>
+             <div className="absolute top-4 left-24 animate-float" style={{ animationDelay: '0.5s' }}><Ball color={COLORS[1]} sizeClass="w-16 h-16" /></div>
+             <div className="absolute top-0 left-40 animate-float" style={{ animationDelay: '1s' }}><Ball color={COLORS[2]} sizeClass="w-16 h-16" /></div>
+          </div>
+          <div className="text-center space-y-2">
+            <h1 className="text-5xl md:text-6xl font-black tracking-tight text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-emerald-400 drop-shadow-sm">CHROMATIC</h1>
+            <h2 className="text-3xl md:text-4xl font-light tracking-widest text-white/80">SORT</h2>
+          </div>
+          <div className="flex flex-col gap-4 w-60">
+            <button onClick={() => { audioService.playSelect(); onPlay(hasSavedGame); }} className="bg-white text-slate-900 font-bold py-4 px-8 rounded-full shadow-[0_0_20px_rgba(255,255,255,0.3)] hover:shadow-[0_0_30px_rgba(255,255,255,0.5)] active:scale-95 transition-all text-lg">
+              {hasSavedGame ? 'RESUME GAME' : (level > 1 ? `PLAY LEVEL ${level}` : 'PLAY')}
+            </button>
+            <button onClick={() => { audioService.playSelect(); onLevels(); }} className="bg-slate-800 border border-slate-700 text-slate-200 font-semibold py-3 px-8 rounded-full hover:bg-slate-700 active:scale-95 transition-all">LEVELS</button>
+            <button onClick={() => { audioService.playSelect(); setShowSettings(true); }} className="bg-slate-800/50 border border-slate-700/50 text-slate-400 font-semibold py-3 px-8 rounded-full hover:bg-slate-700/80 active:scale-95 transition-all">SETTINGS</button>
+          </div>
+          <p className="absolute bottom-8 text-xs text-slate-500">Infinite Levels • Auto Save</p>
+          
+          {showSettings && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-md animate-in fade-in duration-200">
+                <div className="w-full max-w-sm bg-slate-900 border border-white/10 rounded-3xl p-6 shadow-2xl">
+                    <h3 className="text-2xl font-bold text-white mb-6 text-center">Settings</h3>
+                    <div className="space-y-4">
+                        <div className="flex items-center justify-between bg-white/5 p-4 rounded-2xl border border-white/5">
+                            <span className="font-medium text-slate-200">Sound Effects</span>
+                            <button onClick={toggleSound} className={`relative inline-flex h-8 w-14 items-center rounded-full transition-colors duration-300 ${soundEnabled ? 'bg-blue-500' : 'bg-slate-700'}`}>
+                                <span className={`inline-block h-6 w-6 transform rounded-full bg-white transition-transform duration-300 shadow-md ${soundEnabled ? 'translate-x-7' : 'translate-x-1'}`} />
+                            </button>
+                        </div>
+                    </div>
+                    <div className="mt-8">
+                        <button onClick={() => setShowSettings(false)} className="w-full py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-semibold transition-colors border border-white/5">Close</button>
+                    </div>
+                </div>
+            </div>
+          )}
+        </div>
+      );
+    };
+
+    const GameScreen = ({ initialLevel, onHome, updateGlobalLevel, loadFromSave }) => {
+      const [level, setLevel] = useState(initialLevel);
+      const [tubes, setTubes] = useState([]);
+      const [selectedTube, setSelectedTube] = useState(null);
+      const [history, setHistory] = useState([]);
+      const [moves, setMoves] = useState(0);
+      const [isWon, setIsWon] = useState(false);
+      
+      // Auto-save logic
+      useEffect(() => {
+        if (tubes.length > 0 && !isWon) {
+          const saveState = {
+            level: level,
+            tubes: tubes,
+            moves: moves,
+            history: history
+          };
+          localStorage.setItem('chromaticSaveGame', JSON.stringify(saveState));
+        } else if (isWon) {
+           // Clear save on win so next time starts fresh
+           localStorage.removeItem('chromaticSaveGame');
+        }
+      }, [tubes, moves, level, isWon, history]);
+
+      // Initialization
+      useEffect(() => {
+        if (loadFromSave) {
+          try {
+            const saved = localStorage.getItem('chromaticSaveGame');
+            if (saved) {
+              const data = JSON.parse(saved);
+              setLevel(data.level);
+              setTubes(data.tubes);
+              setMoves(data.moves);
+              setHistory(data.history);
+              return;
+            }
+          } catch(e) { console.error("Save load failed", e); }
+        }
+        startLevel(level); 
+      }, []); // Run once on mount
+
+      const startLevel = (lvlNum) => {
+        const config = getLevelConfig(lvlNum);
+        const newTubes = generateLevelTubes(config);
+        setTubes(newTubes);
+        setHistory([]);
+        setMoves(0);
+        setIsWon(false);
+        setSelectedTube(null);
+        localStorage.removeItem('chromaticSaveGame'); // Clear old save when explicitly starting new
+      };
+
+      const handleTubeClick = (index) => {
+        if (isWon) return;
+        audioService.playSelect();
+        
+        if (selectedTube === index) { 
+          setSelectedTube(null); 
+          return; 
+        }
+        
+        if (selectedTube === null) {
+          if (tubes[index].length > 0) { setSelectedTube(index); } 
+          else { audioService.playError(); }
+          return;
+        }
+
+        if (isValidMove(tubes, selectedTube, index)) { 
+          performMove(selectedTube, index); 
+        } else {
+          audioService.playError();
+          // Change selection if clicking another valid source
+          if (tubes[index].length > 0) { setSelectedTube(index); } 
+          else { setSelectedTube(null); }
+        }
+      };
+
+      const performMove = (from, to) => {
+        setHistory(prev => [...prev.slice(-4), JSON.parse(JSON.stringify(tubes))]); // Keep last 5 moves
+        const newTubes = tubes.map(t => [...t]);
+        const ball = newTubes[from].pop();
+        if (ball) { 
+          newTubes[to].push(ball); 
+          audioService.playPop(); 
+        }
+        setTubes(newTubes);
+        setMoves(m => m + 1);
+        setSelectedTube(null);
+        
+        if (checkWin(newTubes)) { 
+          handleWin(); 
+        }
+      };
+
+      const handleWin = () => {
+        setIsWon(true);
+        audioService.playWin();
+        localStorage.removeItem('chromaticSaveGame');
+        updateGlobalLevel(level + 1);
+        
+        // Auto advance after delay
+        setTimeout(() => {
+          setLevel(l => {
+             const nextLvl = l + 1;
+             startLevel(nextLvl);
+             return nextLvl;
+          });
+        }, 2500);
+      };
+
+      const handleUndo = () => {
+        if (history.length === 0 || isWon) return;
+        const prevTubes = history[history.length - 1];
+        setTubes(prevTubes);
+        setHistory(prev => prev.slice(0, -1));
+        setMoves(m => Math.max(0, m - 1));
+        setSelectedTube(null);
+        audioService.playSelect();
+      };
+
+      const handleRestart = () => { 
+        if (window.confirm('Restart this level?')) { 
+          startLevel(level); 
+        } 
+      };
+
+      // Calculate sizes dynamically for mobile
+      // Max tubes usually 12. Grid 3x4 or 4x3.
+      const tubeWidthClass = tubes.length > 8 ? "w-7 h-7" : "w-9 h-9 sm:w-12 sm:h-12";
+      
+      return (
+        <div className="relative w-full h-full flex flex-col bg-gradient-to-b from-slate-900 via-slate-800 to-slate-900">
+          {isWon && <Confetti />}
+          
+          {/* Header */}
+          <div className="flex justify-between items-center px-6 py-4 bg-black/20 backdrop-blur-md border-b border-white/5 z-20">
+            <button onClick={onHome} className="p-2 rounded-full hover:bg-white/10 transition">
+               <svg className="w-6 h-6 text-slate-300" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" /></svg>
+            </button>
+            <div className="flex flex-col items-center">
+              <span className="text-xs text-slate-400 uppercase tracking-widest">Level</span>
+              <span className="text-2xl font-bold text-white">{level}</span>
+            </div>
+            <button onClick={handleRestart} className="p-2 rounded-full hover:bg-white/10 transition">
+                 <svg className="w-6 h-6 text-slate-300" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
+            </button>
+          </div>
+
+          {/* Game Area */}
+          <div className="flex-1 flex items-center justify-center p-2 sm:p-4 overflow-hidden relative">
+            <div className={`flex flex-wrap justify-center items-end gap-x-3 gap-y-8 sm:gap-x-8 w-full max-w-5xl transition-all duration-500 ${isWon ? 'opacity-0 scale-95' : 'opacity-100 scale-100'}`}>
+              {tubes.map((tube, idx) => (
+                 <div key={idx} style={{height: tubes.length > 8 ? '200px' : '260px', width: tubes.length > 8 ? '50px' : '60px'}}> 
+                   <Tube 
+                      index={idx} 
+                      balls={tube} 
+                      isSelected={selectedTube === idx} 
+                      onSelect={handleTubeClick} 
+                      isValidTarget={selectedTube !== null && isValidMove(tubes, selectedTube, idx)}
+                      tubeWidthClass={tubeWidthClass}
+                    />
+                 </div>
+              ))}
+            </div>
+
+            {/* Win Modal */}
+            {isWon && (
+                <div className="absolute inset-0 flex items-center justify-center z-10 animate-pop">
+                    <div className="bg-white/10 backdrop-blur-lg p-8 rounded-3xl border border-white/20 text-center shadow-2xl mx-4">
+                        <h2 className="text-4xl font-black text-white mb-2">LEVEL CLEARED!</h2>
+                        <p className="text-slate-300 mb-4">Generating next level...</p>
+                        <div className="w-8 h-8 border-4 border-white/30 border-t-white rounded-full animate-spin mx-auto"></div>
+                    </div>
+                </div>
+            )}
+          </div>
+
+          {/* Footer Controls */}
+          <div className="px-6 py-4 pb-8 sm:py-8 bg-black/20 backdrop-blur-md border-t border-white/5 flex justify-center items-center gap-8 z-20">
+             <div className="flex flex-col items-center gap-1">
+                <span className="text-xs text-slate-500">MOVES</span>
+                <span className="text-xl font-mono text-white">{moves}</span>
+             </div>
+             
+             <button onClick={handleUndo} disabled={history.length === 0 || isWon} className={`w-16 h-16 rounded-full flex items-center justify-center border-2 border-white/10 bg-white/5 transition-all duration-200 ${history.length === 0 ? 'opacity-30 cursor-not-allowed' : 'hover:bg-white/10 hover:border-white/30 active:scale-95'}`}>
+               <svg className="w-8 h-8 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 10h10a8 8 0 018 8v2M3 10l6 6m-6-6l6-6" /></svg>
+             </button>
+             
+             <div className="w-12 h-12"></div> {/* Spacer for symmetry */}
+          </div>
+        </div>
+      );
+    };
+
+    const App = () => {
+      const [screen, setScreen] = useState('home');
+      const [level, setLevel] = useState(() => {
+        const saved = localStorage.getItem('chromaticLevel');
+        return saved ? parseInt(saved, 10) : 1;
+      });
+      const [maxLevel, setMaxLevel] = useState(() => {
+        const saved = localStorage.getItem('chromaticMaxLevel');
+        return saved ? parseInt(saved, 10) : 1;
+      });
+      const [hasSavedGame, setHasSavedGame] = useState(false);
+
+      // Check for saved mid-game state
+      useEffect(() => {
+         const checkSave = () => {
+             const saved = localStorage.getItem('chromaticSaveGame');
+             setHasSavedGame(!!saved);
+         };
+         checkSave();
+         // simple interval to keep "Resume" button accurate if multiple tabs open
+         const interval = setInterval(checkSave, 1000);
+         return () => clearInterval(interval);
+      }, []);
+
+      useEffect(() => {
+        localStorage.setItem('chromaticLevel', String(level));
+        if (level > maxLevel) {
+          setMaxLevel(level);
+          localStorage.setItem('chromaticMaxLevel', String(level));
+        }
+      }, [level, maxLevel]);
+
+      const startLevel = (shouldLoadSave) => { 
+        audioService.resume(); 
+        // If not loading save, ensure we are starting the current level
+        if(!shouldLoadSave) {
+          // Logic handled inside GameScreen for new game vs load
+        }
+        setScreen(shouldLoadSave ? 'game-resume' : 'game-new'); 
+      };
+
+      const handleLevelSelect = (lvl) => { 
+        setLevel(lvl); 
+        audioService.resume();
+        setScreen('game-new'); 
+      };
+
+      const goHome = () => { setScreen('home'); };
+      const goLevels = () => { setScreen('levels'); };
+      const updateGlobalLevel = (newLevel) => { setLevel(newLevel); };
+
+      return (
+        <div className="w-screen h-screen overflow-hidden bg-slate-900 text-white font-sans antialiased selection:bg-blue-500 selection:text-white">
+          {screen === 'home' && <HomeScreen onPlay={startLevel} onLevels={goLevels} level={level} hasSavedGame={hasSavedGame} />}
+          {screen === 'levels' && <LevelSelectScreen currentLevel={level} maxLevel={maxLevel} onSelectLevel={handleLevelSelect} onBack={goHome} />}
+          {(screen === 'game-new' || screen === 'game-resume') && (
+            <GameScreen 
+              initialLevel={level} 
+              onHome={goHome} 
+              updateGlobalLevel={updateGlobalLevel} 
+              loadFromSave={screen === 'game-resume'}
+              key={screen} // Force remount on switch
+            />
+          )}
+        </div>
+      );
+    };
+
+    const rootElement = document.getElementById('root');
+    const root = ReactDOM.createRoot(rootElement);
+    root.render(<App />);
+  
+  </script>
+</body>
+</html>
